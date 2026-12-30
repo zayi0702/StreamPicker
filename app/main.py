@@ -314,8 +314,8 @@ async def manifest(secret: str):
 async def manifest_mobile(secret: str):
     _check(secret)
     return {**MANIFEST, "id": MANIFEST["id"] + ".mobile",
-            "name": f"{ADDON_NAME} TV Safe",
-            "description": "TV-safe variant: 720p H.264 max, under 12 Mbps."}
+            "name": "Auto Stream",
+            "description": "Auto Stream: PC 1080p; TV/mobile tiered TV-safe fallback (720p H.264, then 1080p H.264, then 720p HEVC, all under ~11 Mbps)."}
 
 
 @app.get("/{secret}/slow/manifest.json")
@@ -331,7 +331,8 @@ async def manifest_slow_mobile(secret: str):
     _check(secret)
     return {**SLOW_MANIFEST, "id": SLOW_MANIFEST["id"] + ".mobile",
             "name": f"{SLOW_NAME} TV Safe",
-            "description": "Best-quality TV-safe picker: 720p H.264 max, under 12 Mbps."}
+            "description": "Best-quality TV-safe picker: tiered fallback 720p H.264 / 1080p H.264 / 720p HEVC, under ~11 Mbps."}
+
 
 
 async def _streams(media: str, media_id: str, profile: str, slow: bool = False,
@@ -428,7 +429,14 @@ async def decode_failure(secret: str, body: DecodeFailureBody):
 @app.get("/{secret}/mobile/stream/{media}/{media_id}.json")
 async def stream_mobile(secret: str, media: str, media_id: str, request: Request):
     _check(secret)
-    return await _streams(media, media_id, "mobile", request=request)
+    # One installed addon on every device (account sync). Desktop client
+    # gets the 1080p PC lane; TV/phone/tablet Android stays TV-safe.
+    ua = (request.headers.get("user-agent") or "").lower()
+    desktop = any(k in ua for k in ("nuviodesktop", "windows", "macintosh",
+                                     "x11; linux x86_64"))
+    profile = "pc" if desktop else "mobile"
+    logger.info(f"auto-stream profile={profile} ua={ua[:60]}")
+    return await _streams(media, media_id, profile, request=request)
 
 
 @app.get("/{secret}/slow/stream/{media}/{media_id}.json")

@@ -3,12 +3,22 @@
 > **Fork maintenance (zayi0702):** maintained fork of
 > [arah91-bit/StreamPicker](https://github.com/arah91-bit/StreamPicker).
 > Upstream changes are reviewed manually before merging; versions are pinned
-> for deployment. Fork change: the mobile lane is a **TV Safe** lane —
-> 720p H.264 max, under 12 Mbps, rejecting HEVC/x265, AV1, 10-bit,
-> HDR/Dolby, REMUX, TrueHD and Atmos — for low-RAM TVs that freeze on
-> heavy sources. Probe-measured codec/height are enforced when available;
-> unknown-label MP4 is allowed (verified Easynews files can omit codec in
-> the release name), unknown MKV is rejected. No credentials are bundled;
+> for deployment. Fork change: the mobile lane is a **TV Safe** lane with
+> a general tiered fallback for low-RAM TVs that freeze on heavy sources.
+> Tier 1: verified 720p H.264 under ~11 Mbps. If empty, tier 2: verified
+> 1080p H.264 under the same ceiling. If empty, tier 3: verified 720p
+> HEVC, labelled fallback. All tiers reject AV1, 10-bit, HDR/Dolby,
+> REMUX, TrueHD and Atmos (tiers 1–2 also reject HEVC). If no tier has a
+> strong-identity stream, the best transport-probed compatible/unknown
+> candidate with exact episode/year or trusted IMDb routing may serve,
+> labelled unverified; contradiction/cam/screener/wrong-audio never
+> serve. "Nothing Found" is shown only when upstream truly returned
+> zero streams; upstream-nonzero-but-unusable answers empty so a direct
+> addon fallback in the player can show. The same mobile manifest gives
+> desktop clients a 1080p PC lane. Probe-measured codec/height/bitrate
+> are enforced when available; unknown-label MP4 is allowed (verified
+> Easynews files can omit codec in the release name), unknown MKV is
+> rejected in the H.264 tiers. No credentials are bundled;
 > keep your `.env`, addon secret and custom addon URLs private (custom
 > addon URLs are stored in plain config) and run LAN-only or behind HTTPS
 > with a strong dashboard password.

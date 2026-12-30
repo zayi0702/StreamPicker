@@ -233,14 +233,48 @@ def _cap_bps(base: int | None) -> int | None:
 
 PROFILES = {
     "full": {"max_res": 10_000, "max_bps": _cap_bps(None), "tv_safe": False},
-    # TV-safe lane: 720p H.264 only, file bitrate < ~12 Mbps.
-    "mobile": {"max_res": 720, "max_bps": _cap_bps(1_400_000), "tv_safe": True},
+    # Zen TCL TV lane, tier 1: 720p H.264 only, file bitrate < ~11.2 Mbps.
+    "mobile": {"max_res": 720, "max_bps": _cap_bps(1_400_000),
+               "tv_safe": True, "tv_tier": 1},
+    # Zen PC (1080p monitor): same addon, desktop client gets 1080p lane.
+    "pc": {"max_res": 1080, "max_bps": _cap_bps(2_500_000), "tv_safe": False},
+    # TV tiered fallback (see _tv_tiered_fallback). Tier 2: verified 1080p
+    # H.264 under the same ~11.2 Mbps ceiling, no HEVC/AV1/HDR/Dolby/REMUX/
+    # TrueHD/Atmos/10-bit. Tier 3: verified 720p HEVC under the ceiling,
+    # same exclusions. Both only serve when every earlier tier is empty.
+    "mobile_t2": {"max_res": 1080, "max_bps": _cap_bps(1_400_000),
+                  "tv_safe": False, "tv_tier": 2},
+    "mobile_t3": {"max_res": 720, "max_bps": _cap_bps(1_400_000),
+                  "tv_safe": False, "tv_tier": 3},
 }
 _TV_BAD_RE = re.compile(
     r"\b(?:hevc|x265|h\.?265|av1|10[\s._-]?bit|hdr(?:10\+?)?|dolby|remux|truehd|atmos)\b",
     re.I)
+_TV_T3_BAD_RE = re.compile(
+    r"\b(?:av1|10[\s._-]?bit|hdr(?:10\+?)?|dolby|remux|truehd|atmos)\b",
+    re.I)
 _TV_AVC_RE = re.compile(r"\b(?:avc|x264|h\.?264)\b", re.I)
+_TV_HEVC_RE = re.compile(r"\b(?:hevc|x265|h\.?265)\b", re.I)
 _TV_MP4_RE = re.compile(r"\.(?:mp4|m4v)(?:\b|$)", re.I)
+_TV_CLAIMED_RES = [
+    (re.compile(r"2160p|4k|\buhd\b", re.I), 2160),
+    (re.compile(r"1440p", re.I), 1440),
+    (re.compile(r"1080p", re.I), 1080),
+    (re.compile(r"720p", re.I), 720),
+    (re.compile(r"480p|\bsd\b", re.I), 480),
+]
+
+
+def _claimed_res(text: str) -> int:
+    """Resolution the release label actually claims; 0 when it claims none.
+
+    _resolution() defaults unknown labels to 480, which would let an
+    unlabelled 1080p file pose as tier-1/tier-3 material. Tier checks need
+    the honest "unknown" so the probe's measured height decides."""
+    for rx, res in _TV_CLAIMED_RES:
+        if rx.search(text):
+            return res
+    return 0
 
 def _result_key(profile_name: str, media: str, media_id: str,
                 slow: bool = False) -> str:
@@ -297,6 +331,25 @@ _acquire_tasks: set[asyncio.Task] = set()
 # fast addon is at that moment serving a verified stream for. Keyed by the *fast*
 # (online) cache_key "{profile}:{media}:{media_id}"; entries expire with CACHE_TTL.
 _fast_verified: dict[str, tuple[float, list[tuple[dict, probe.ProbeResult]]]] = {}
+
+# Transport-probed candidates whose identity stayed compatible/unknown during
+# this request. The TV tiered fallback may serve the best of them, labelled
+# unverified, when no strong-identity stream exists in any tier. A list in a
+# ContextVar so the fast race / probe waves can append without changing
+# their return shapes; pick()/pick_slow() install a fresh list per request.
+_transport_ok_ctx: ContextVar[list | None] = ContextVar(
+    "transport_ok", default=None)
+
+# TV tiered-fallback answers, keyed "{media}:{media_id}". Kept apart from
+# _cache: a tier-2/3 or identity-unverified leader must never be served as a
+# tier-1 cache hit, and a later tier-1 verified result must win over it.
+_tv_fallback_cache: dict[str, tuple[float, list[dict]]] = {}
+TV_FALLBACK_CACHE_TTL = float(os.environ.get("TV_FALLBACK_CACHE_TTL", "1800"))
+# Foreground probe budget for the tiered fallback when tier 1 already spent
+# most of the request window. Bounded so a nonempty pool always gets a real
+# probe attempt instead of an early empty answer.
+TV_FALLBACK_PROBE_BUDGET = float(
+    os.environ.get("TV_FALLBACK_PROBE_BUDGET", "25"))
 
 
 def _publish_fast_verified(
@@ -876,6 +929,25 @@ def _apply_probe_quality(s: dict, r, runtime: float) -> None:
     s["_effres"] = _effective_resolution(s, runtime)
 
 
+def _record_transport_ok(s: dict, r) -> None:
+    """Remember a transport-probed candidate identity could not confirm.
+
+    Only compatible/unknown identity with acceptable audio is recorded;
+    a contradiction or proven-wrong audio is different media and must
+    never become a fallback, labelled or not."""
+    bucket = _transport_ok_ctx.get()
+    if bucket is None:
+        return
+    if s.get(_IDENTITY_STATE_KEY) not in (content_identity.COMPATIBLE,
+                                          content_identity.UNKNOWN):
+        return
+    if not _audio_ok(s) or _CAMTS_RE.search(_stream_text(s)):
+        return
+    if any(prev.get("url") == s.get("url") for prev, _ in bucket):
+        return
+    bucket.append((s, r))
+
+
 def _apply_probe_evidence(s: dict, r, runtime: float) -> bool:
     """Fold transport/media evidence into one candidate and return #1 eligibility.
 
@@ -901,6 +973,7 @@ def _apply_probe_evidence(s: dict, r, runtime: float) -> bool:
                 ("pack_member_reused" if s.get("_nzb_pack_seeded")
                  else "pack_member_verified"), count=1)
     else:
+        _record_transport_ok(s, r)
         telemetry.record_cache_event(
             "transport_ok_identity_rejected", count=1,
             detail=(f"{s.get('_source_key') or 'unknown'}:"
@@ -1781,22 +1854,56 @@ def _usable(s: dict, profile: dict, runtime: float) -> bool:
         size = _size_bytes(s)
         if size and size / runtime > profile["max_bps"]:
             return False
-    if profile.get("tv_safe"):
-        if _TV_BAD_RE.search(text):
-            return False
+    tier = profile.get("tv_tier") or (1 if profile.get("tv_safe") else 0)
+    if tier:
         measured_codec = str(s.get("_vcodec_real") or s.get("_vcodec") or "").lower()
-        if measured_codec and measured_codec != "h264":
-            return False
         measured_height = int(s.get("_vheight") or 0)
-        if measured_height > 720:
+        claimed = _claimed_res(text)
+        # Measured video bitrate (bits/s) over the profile ceiling
+        # (bytes/s) rejects even when no file size was declared.
+        measured_vbr = float(s.get("_vbitrate") or 0)
+        if measured_vbr and profile["max_bps"] \
+                and measured_vbr / 8 > profile["max_bps"]:
             return False
-        # Explicit AVC passes. Unknown-label MP4 passes because probe-verified
-        # Easynews MP4 files can omit resolution/codec in the release name;
-        # unknown MKV and every explicit non-AVC codec are rejected.
-        if not (_TV_AVC_RE.search(text) or measured_codec == "h264" or _TV_MP4_RE.search(text)):
-            return False
-        if _resolution(s) == 0 and not _TV_MP4_RE.search(text):
-            return False
+        if tier in (1, 2):
+            # H.264 tiers: no HEVC/AV1/10-bit/HDR/Dolby/REMUX/TrueHD/Atmos.
+            if _TV_BAD_RE.search(text):
+                return False
+            if measured_codec and measured_codec != "h264":
+                return False
+            # Explicit AVC passes. Unknown-label MP4 passes because
+            # probe-verified Easynews MP4 files can omit resolution/codec
+            # in the release name; unknown MKV and every explicit non-AVC
+            # codec are rejected. The probe's measured codec/height is
+            # re-checked here after probing, so a mislabelled file cannot
+            # keep a tier it does not belong to.
+            if not (_TV_AVC_RE.search(text) or measured_codec == "h264"
+                    or _TV_MP4_RE.search(text)):
+                return False
+            if tier == 1:
+                if claimed > 720 or measured_height > 720:
+                    return False
+                if claimed == 0 and not _TV_MP4_RE.search(text):
+                    return False
+            else:
+                # Tier 2 is the 1080p H.264 lane. A claimed 720p file is
+                # tier-1 material and was already given its chance; an
+                # unlabelled AVC/MP4 may still prove to be 1080p (or a
+                # tier-1-class 720p) once probed.
+                if claimed not in (0, 1080) or measured_height > 1080:
+                    return False
+        else:
+            # Tier 3: 720p HEVC only, same HDR/Dolby/REMUX/TrueHD/Atmos/
+            # AV1/10-bit exclusions. Explicit HEVC or a measured HEVC
+            # bitstream is required; unknown-codec files do not qualify.
+            if _TV_T3_BAD_RE.search(text):
+                return False
+            if measured_codec and measured_codec != "hevc":
+                return False
+            if not (_TV_HEVC_RE.search(text) or measured_codec == "hevc"):
+                return False
+            if claimed > 720 or measured_height > 720:
+                return False
     return True
 
 
@@ -2100,6 +2207,8 @@ def invalidate(media_id: str) -> None:
         hit = _cache.pop(k, None)
         if hit:
             _archive_stale(k, hit)
+    for k in [k for k in _tv_fallback_cache if k.endswith(suffix)]:
+        _tv_fallback_cache.pop(k, None)
 
 
 def private_source_changed(media_id: str) -> None:
@@ -2507,6 +2616,17 @@ async def _fast_no_verified(cache_key: str, media: str, media_id: str,
         logger.info(f"{cache_key}: nothing verified in fast budget — answering "
                     f"empty while {len(pool)} candidate(s) finish verifying")
         return []
+    # Honest empty: the filtered pool being empty is not upstream being
+    # empty. A "Nothing Found" notice here would block the direct addon
+    # fallback in the player even though upstream returned streams this
+    # profile could not use. Notice only when upstream truly returned zero.
+    upstream = sum(len(sources.peek(src, media, media_id) or [])
+                   for src in sources.search_all())
+    if upstream:
+        logger.info(f"{cache_key}: upstream returned {upstream} stream(s), "
+                    "none usable in this profile — answering empty, "
+                    "no 'not found' notice")
+        return []
     logger.info(f"{cache_key}: every source answered empty — 'not found'")
     return [_notice_stream("not_found")]
 
@@ -2695,7 +2815,9 @@ async def _race_fast(media: str, media_id: str, profile: dict, runtime: float,
         again, identity_rejected = identity_rejected, []
         recovered = []
         for vs, vr in again:
-            if _apply_probe_evidence(vs, vr, runtime):
+            if _apply_probe_evidence(vs, vr, runtime) and (
+                    not profile.get("tv_tier")
+                    or _usable(vs, profile, runtime)):
                 recovered.append((vs, vr))
             else:
                 identity_rejected.append((vs, vr))
@@ -2931,7 +3053,12 @@ async def _race_fast(media: str, media_id: str, profile: dict, runtime: float,
                 if passed:
                     identity_passed = []
                     for vs, vr in passed:
-                        if _apply_probe_evidence(vs, vr, runtime):
+                        # TV tiers re-check measured codec/height/bitrate:
+                        # a mislabelled file must not keep a tier the probe
+                        # just proved it does not belong to.
+                        if _apply_probe_evidence(vs, vr, runtime) and (
+                                not profile.get("tv_tier")
+                                or _usable(vs, profile, runtime)):
                             identity_passed.append((vs, vr))
                         else:
                             identity_rejected.append((vs, vr))
@@ -2966,10 +3093,299 @@ async def _race_fast(media: str, media_id: str, profile: dict, runtime: float,
     return verified, pool
 
 
+def _real_streams(streams: list[dict]) -> list[dict]:
+    """Streams that are actual media rows, not picker notice placeholders."""
+    return [s for s in streams if not s.get(_NOTICE_STATE_KEY)]
+
+
+def _label_fallback(streams: list[dict], label: str) -> list[dict]:
+    """Stamp a fallback tier onto each row's display name, keeping rank."""
+    out = []
+    for s in streams:
+        row = dict(s)
+        name = str(row.get("name") or "Stream")
+        m = _RANK_RE.match(name)
+        if m:
+            row["name"] = f"\u26a0 {m.group(1)} \u00b7 {label} \u00b7 {name[m.end():]}"
+        elif not name.startswith("\u26a0"):
+            row["name"] = f"\u26a0 {label} \u00b7 {name}"
+        out.append(row)
+    return out
+
+
+def _tv_tier_of(s: dict, runtime: float) -> int:
+    """First TV tier (1/2/3) this candidate satisfies, else 0."""
+    for tier, name in ((1, "mobile"), (2, "mobile_t2"), (3, "mobile_t3")):
+        if _usable(s, PROFILES[name], runtime):
+            return tier
+    return 0
+
+
+def _identity_fallback_ok(s: dict, media: str) -> bool:
+    """May a compatible/unknown-identity stream serve as labelled fallback?
+
+    Requires positive routing evidence and no contradiction (the caller
+    already excluded contradiction/cam/wrong-audio): an exact episode tag
+    for series, an exact release year for movies, or trusted IMDb routing
+    (a user-added addon such as AIOStreams, or an internal lane, queried
+    by the exact IMDb id / episode)."""
+    if s.get(_IDENTITY_STATE_KEY) not in (content_identity.COMPATIBLE,
+                                          content_identity.UNKNOWN):
+        return False
+    profile = _identity_profile_ctx.get()
+    text = " ".join(filter(None, (s.get(_IDENTITY_TEXT_KEY),
+                                  _stream_text(s))))
+    if profile is not None and media == "series" \
+            and profile.season is not None:
+        relation = content_identity.episode_relation(
+            text, (profile.season, profile.episode), profile.air_date)
+        if relation in ("exact", "starts"):
+            return True
+        if relation == "contradiction":
+            return False
+    if profile is not None and media == "movie" and profile.years:
+        years = {int(y) for y in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)",
+                                            text)}
+        if years & set(profile.years):
+            return True
+        if years:
+            return False
+    source = str(s.get("_source_key") or "")
+    return source.startswith("x:") or source in (
+        sources.EASYNEWS, sources.NZB, sources.PROWLARR, "library")
+
+
+async def _probe_tv_stage(cands: list[dict], profile: dict, runtime: float,
+                          deadline: float, want: int = 3,
+                          ) -> list[tuple[dict, probe.ProbeResult]]:
+    """Bounded foreground probe of one fallback tier's best candidates.
+
+    Returns strong-identity, tier-compliant (measured codec/height/bitrate
+    re-checked) successes. Transport successes identity could not confirm
+    are recorded for the identity-fallback stage via _apply_probe_evidence.
+    Candidates are probed best-first, one copy per distinct release, and
+    exact-URL cooldowns are honoured unless that would leave nothing to
+    probe at all \u2014 a nonempty pool must not answer empty unprobed."""
+    if not cands or time.monotonic() >= deadline:
+        return []
+    fresh = [s for s in cands if not candidate_health.should_skip(s)]
+    ordered = fresh or cands
+    slice_: list[dict] = []
+    seen_idents: set[str] = set()
+    for s in ordered:
+        ident = _release_ident(s)
+        if ident and ident in seen_idents:
+            continue
+        if ident:
+            seen_idents.add(ident)
+        slice_.append(s)
+        if len(slice_) >= 12:
+            break
+    passed = await probe.probe_race(
+        slice_, _need_bps_fn(runtime), PROBE_TTFB_MAX,
+        want=want, concurrency=PROBE_BATCH, deadline=deadline,
+        expect_secs=_probe_runtime(runtime))
+    strong = []
+    for s, r in passed:
+        if _apply_probe_evidence(s, r, runtime) \
+                and _usable(s, profile, runtime):
+            strong.append((s, r))
+    strong.sort(key=_verified_key, reverse=True)
+    return strong
+
+
+async def _tv_tiered_fallback(media: str, media_id: str, started: float,
+                              ) -> list[dict]:
+    """General TV fallback when tier 1 (720p H.264) has no verified stream.
+
+    Tier 2: verified 1080p H.264 under ~11.2 Mbps, no HEVC/AV1/HDR/Dolby/
+    REMUX/TrueHD/Atmos/10-bit. Tier 3: verified 720p HEVC under the same
+    ceiling, labelled fallback. Then identity fallback: the best
+    transport-probed compatible, then unknown, candidate with exact
+    episode/year or trusted IMDb routing and no contradiction, labelled
+    unverified. Never contradiction/cam/screener/wrong-audio.
+
+    Honest empty: the "Nothing Found" notice only when upstream truly
+    returned zero streams; upstream-nonzero-but-unusable returns [] so
+    the direct AIOStreams addon in the player can show its own list
+    instead of being blocked by our notice."""
+    cache_key = f"{media}:{media_id}"
+    hit = _tv_fallback_cache.get(cache_key)
+    if hit and time.monotonic() - hit[0] < TV_FALLBACK_CACHE_TTL:
+        logger.info(f"tv-fallback {cache_key}: cache hit "
+                    f"({len(hit[1])} stream(s))")
+        return [dict(s) for s in hit[1]]
+
+    now = time.monotonic()
+    # Bounded foreground budget: normally the remainder of the request
+    # window; if tier 1 spent it, a short extension whose result is cached
+    # for the retry rather than an early empty answer.
+    deadline = max(started + TOTAL_DEADLINE,
+                   min(now + TV_FALLBACK_PROBE_BUDGET,
+                       started + TOTAL_DEADLINE + TV_FALLBACK_PROBE_BUDGET))
+
+    await _resolve_identity_profile(media, media_id)
+    await _resolve_accept_langs(media, media_id)
+    runtime = await _runtime_seconds(media, media_id)
+
+    # Join the shared upstream searches (already running/cached from the
+    # tier-1 pick) so the full pool \u2014 not just the tier-1-filtered slice \u2014
+    # decides the fallback. Bounded: leave room to probe.
+    srcs = sources.search_all()
+    for src in srcs:
+        sources.start(src, media, media_id)
+    wait = max(min(15.0, deadline - time.monotonic() - 10.0), 0.5)
+    results = await asyncio.gather(
+        *(sources.get(src, media, media_id, wait=wait) for src in srcs),
+        return_exceptions=True)
+    raw: list[dict] = []
+    for r in results:
+        if isinstance(r, list):
+            raw.extend(r)
+    upstream_total = len(raw)
+    settled = not sources.in_progress(media, media_id)
+    lib: list[dict] = []
+    if library.enabled():
+        try:
+            lib = await asyncio.wait_for(
+                library.streams(media, media_id), timeout=5)
+        except Exception:
+            lib = []
+
+    pool: list[dict] = []
+    seen_urls: set[str] = set()
+    infohash = 0
+    for s in [_ingested_stream(x) for x in raw + lib]:
+        if not s.get("url"):
+            if s.get("infoHash"):
+                infohash += 1
+            continue
+        if s["url"] in seen_urls:
+            continue
+        seen_urls.add(s["url"])
+        pool.append(s)
+    _annotate_identity(pool)
+    _annotate_quality(pool, runtime)
+    pool.sort(key=_quality_key, reverse=True)
+
+    tiers: dict[int, list[dict]] = {1: [], 2: [], 3: []}
+    states: dict[str, int] = {}
+    for s in pool:
+        state = str(s.get(_IDENTITY_STATE_KEY) or "unknown")
+        states[state] = states.get(state, 0) + 1
+        tier = _tv_tier_of(s, runtime)
+        if tier:
+            tiers[tier].append(s)
+    logger.info(
+        f"tv-fallback {cache_key}: upstream={upstream_total} "
+        f"url={len(pool)} infohash={infohash} library={len(lib)} "
+        f"tier1={len(tiers[1])} tier2={len(tiers[2])} tier3={len(tiers[3])} "
+        f"strong={states.get('strong', 0)} "
+        f"compatible={states.get('compatible', 0)} "
+        f"unknown={states.get('unknown', 0)} "
+        f"contradiction={states.get('contradiction', 0)} settled={settled}")
+
+    def stage_deadline(fraction: float) -> float:
+        remaining = deadline - time.monotonic()
+        return min(deadline, time.monotonic()
+                   + max(6.0, remaining * fraction))
+
+    for tier, profile_name, label in (
+            (2, "mobile_t2", "Fallback 1080p H.264"),
+            (3, "mobile_t3", "Fallback 720p HEVC")):
+        strong = await _probe_tv_stage(
+            tiers[tier], PROFILES[profile_name], runtime,
+            stage_deadline(0.55 if tier == 2 else 0.65))
+        if strong:
+            streams = _label_fallback(
+                _assemble(strong, [], None, key=_verified_key), label)
+            _tv_fallback_cache[cache_key] = (time.monotonic(), streams)
+            logger.info(f"tv-fallback {cache_key}: tier{tier} served "
+                        f"{len(streams)} verified stream(s)")
+            return [dict(s) for s in streams]
+
+    # Identity fallback. First use anything already transport-probed this
+    # request (tier-1 race + the stages above); if nothing eligible was
+    # probed, probe the best compatible, then unknown, tier-compliant
+    # candidates in the foreground instead of answering empty.
+    def eligible_transport_ok() -> list[tuple[dict, probe.ProbeResult]]:
+        rows = []
+        for s, r in (_transport_ok_ctx.get() or []):
+            if not _identity_fallback_ok(s, media):
+                continue
+            if not _tv_tier_of(s, runtime):
+                continue
+            rows.append((s, r))
+        rows.sort(key=lambda pair: (
+            pair[0].get(_IDENTITY_STATE_KEY) == content_identity.COMPATIBLE,
+            -_tv_tier_of(pair[0], runtime),
+            _quality_key(pair[0])), reverse=True)
+        return rows
+
+    proven = eligible_transport_ok()
+    if not proven:
+        probed_urls = {s.get("url") for s, _ in (_transport_ok_ctx.get() or [])}
+        for state in (content_identity.COMPATIBLE, content_identity.UNKNOWN):
+            cands = [s for tier in (1, 2, 3) for s in tiers[tier]
+                     if s.get(_IDENTITY_STATE_KEY) == state
+                     and s.get("url") not in probed_urls
+                     and _identity_fallback_ok(s, media)]
+            uniq: list[dict] = []
+            seen: set[str] = set()
+            for s in cands:
+                if s["url"] not in seen:
+                    seen.add(s["url"])
+                    uniq.append(s)
+            if uniq:
+                await _probe_tv_stage(
+                    uniq, PROFILES["mobile_t2"], runtime,
+                    stage_deadline(0.8), want=2)
+                proven = eligible_transport_ok()
+                if proven:
+                    break
+
+    if proven:
+        streams = []
+        for s, r in proven[:3]:
+            out = _ingested_stream(s)
+            out[_TRANSPORT_OK_KEY] = True
+            tier = _tv_tier_of(s, runtime)
+            tier_label = {1: "720p H.264", 2: "1080p H.264",
+                          3: "720p HEVC"}.get(tier, "stream")
+            out["name"] = (f"\u26a0 Unverified identity \u00b7 {tier_label} \u00b7 "
+                           + str(out.get("name") or "Stream"))
+            warning = ("Identity unverified \u2014 plays, but the title could "
+                       "not be confirmed.")
+            if out.get("description"):
+                out["description"] = f"{warning}\n{out['description']}"
+            else:
+                out["title"] = f"{warning}\n{out.get('title', '')}"
+            streams.append(out)
+        _tv_fallback_cache[cache_key] = (time.monotonic(), streams)
+        logger.info(f"tv-fallback {cache_key}: identity fallback served "
+                    f"{len(streams)} unverified stream(s), best state="
+                    f"{proven[0][0].get(_IDENTITY_STATE_KEY)}")
+        return [dict(s) for s in streams]
+
+    if upstream_total == 0 and not lib and settled:
+        logger.info(f"tv-fallback {cache_key}: upstream zero \u2014 "
+                    "'nothing found' notice")
+        return [_notice_stream("not_found")]
+    logger.info(f"tv-fallback {cache_key}: upstream nonzero but unusable "
+                f"({upstream_total} stream(s)) \u2014 answering empty so the "
+                "direct addon fallback can show")
+    return []
+
+
 async def pick(media: str, media_id: str, profile_name: str = "full") -> list[dict]:
+    started = time.monotonic()
+    _transport_ok_ctx.set([])
     streams = await _pick_fast(media, media_id, profile_name)
-    return _display_gate(_result_key(profile_name, media, media_id),
-                         media, media_id, streams)
+    streams = _display_gate(_result_key(profile_name, media, media_id),
+                            media, media_id, streams)
+    if profile_name == "mobile" and not _real_streams(streams):
+        return await _tv_tiered_fallback(media, media_id, started)
+    return streams
 
 
 async def _pick_fast(media: str, media_id: str,
@@ -3507,9 +3923,14 @@ async def _no_source(cache_key: str, media: str, media_id: str,
 
 async def pick_slow(media: str, media_id: str,
                     profile_name: str = "full") -> list[dict]:
+    started = time.monotonic()
+    _transport_ok_ctx.set([])
     streams = await _pick_best(media, media_id, profile_name)
-    return _display_gate(_result_key(profile_name, media, media_id, slow=True),
-                         media, media_id, streams)
+    streams = _display_gate(_result_key(profile_name, media, media_id, slow=True),
+                            media, media_id, streams)
+    if profile_name == "mobile" and not _real_streams(streams):
+        return await _tv_tiered_fallback(media, media_id, started)
+    return streams
 
 
 async def _pick_best(media: str, media_id: str,
