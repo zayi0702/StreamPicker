@@ -144,6 +144,17 @@ class TvTieredFallbackTests(unittest.IsolatedAsyncioTestCase):
         streams = await self._run(raw)
         self.assertEqual(1, len(streams))
         self.assertIn("Fallback 1080p H.264", streams[0]["name"])
+        self.assertTrue(streams[0]["name"].startswith("⚠ 1 ·"),
+                        streams[0]["name"])
+
+    async def test_tier1_pool_gets_foreground_probe(self):
+        # Race answered empty with a nonempty tier-1 pool still verifying;
+        # the fallback must probe it in the foreground, not answer empty.
+        raw = [_stream("Example.Movie.2024.720p.WEB-DL.H.264-GRP.mkv")]
+        del raw[0][picker._IDENTITY_STATE_KEY]
+        streams = await self._run(raw)
+        self.assertEqual(1, len(streams))
+        self.assertNotIn("Fallback", streams[0]["name"])
 
     async def test_tier3_serves_720_hevc_labelled(self):
         raw = [_stream("Example.Movie.2024.720p.WEB-DL.HEVC-GRP.mkv")]

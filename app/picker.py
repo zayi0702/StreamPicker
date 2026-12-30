@@ -3104,7 +3104,7 @@ def _label_fallback(streams: list[dict], label: str) -> list[dict]:
     for s in streams:
         row = dict(s)
         name = str(row.get("name") or "Stream")
-        m = _RANK_RE.match(name)
+        m = re.match(r"^\S+\s+(\d+)\s+\u00b7\s+", name)
         if m:
             row["name"] = f"\u26a0 {m.group(1)} \u00b7 {label} \u00b7 {name[m.end():]}"
         elif not name.startswith("\u26a0"):
@@ -3289,6 +3289,19 @@ async def _tv_tiered_fallback(media: str, media_id: str, started: float,
         remaining = deadline - time.monotonic()
         return min(deadline, time.monotonic()
                    + max(6.0, remaining * fraction))
+
+    # Tier 1 again, foreground: the fast race can answer empty while its
+    # pool is still verifying in the background (or every candidate was
+    # cooldown-skipped). A nonempty tier-1 pool gets a bounded foreground
+    # probe here instead of an early empty answer.
+    strong1 = await _probe_tv_stage(
+        tiers[1], PROFILES["mobile"], runtime, stage_deadline(0.45))
+    if strong1:
+        streams = _assemble(strong1, [], None, key=_verified_key)
+        _store(_result_key("mobile", media, media_id), streams)
+        logger.info(f"tv-fallback {cache_key}: tier1 foreground probe "
+                    f"served {len(streams)} verified stream(s)")
+        return [dict(s) for s in streams]
 
     for tier, profile_name, label in (
             (2, "mobile_t2", "Fallback 1080p H.264"),
