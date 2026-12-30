@@ -314,9 +314,8 @@ async def manifest(secret: str):
 async def manifest_mobile(secret: str):
     _check(secret)
     return {**MANIFEST, "id": MANIFEST["id"] + ".mobile",
-            "name": f"{ADDON_NAME} (Mobile)",
-            "description": "Bandwidth-capped variant for phones/tablets: "
-                           "1080p max, modest file bitrates."}
+            "name": f"{ADDON_NAME} TV Safe",
+            "description": "TV-safe variant: 720p H.264 max, under 12 Mbps."}
 
 
 @app.get("/{secret}/slow/manifest.json")
@@ -331,9 +330,8 @@ async def manifest_slow(secret: str):
 async def manifest_slow_mobile(secret: str):
     _check(secret)
     return {**SLOW_MANIFEST, "id": SLOW_MANIFEST["id"] + ".mobile",
-            "name": f"{SLOW_NAME} (Mobile)",
-            "description": "Best-quality picker, bandwidth-capped for "
-                           "phones/tablets: 1080p max, modest file bitrates."}
+            "name": f"{SLOW_NAME} TV Safe",
+            "description": "Best-quality TV-safe picker: 720p H.264 max, under 12 Mbps."}
 
 
 async def _streams(media: str, media_id: str, profile: str, slow: bool = False,

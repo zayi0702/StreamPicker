@@ -232,10 +232,15 @@ def _cap_bps(base: int | None) -> int | None:
 
 
 PROFILES = {
-    "full": {"max_res": 10_000, "max_bps": _cap_bps(None)},
-    # phones/tablets on cell data: 1080p cap, file bitrate <= ~12 Mbps
-    "mobile": {"max_res": 1080, "max_bps": _cap_bps(1_500_000)},
+    "full": {"max_res": 10_000, "max_bps": _cap_bps(None), "tv_safe": False},
+    # TV-safe lane: 720p H.264 only, file bitrate < ~12 Mbps.
+    "mobile": {"max_res": 720, "max_bps": _cap_bps(1_400_000), "tv_safe": True},
 }
+_TV_BAD_RE = re.compile(
+    r"\b(?:hevc|x265|h\.?265|av1|10[\s._-]?bit|hdr(?:10\+?)?|dolby|remux|truehd|atmos)\b",
+    re.I)
+_TV_AVC_RE = re.compile(r"\b(?:avc|x264|h\.?264)\b", re.I)
+_TV_MP4_RE = re.compile(r"\.(?:mp4|m4v)(?:\b|$)", re.I)
 
 def _result_key(profile_name: str, media: str, media_id: str,
                 slow: bool = False) -> str:
@@ -1775,6 +1780,22 @@ def _usable(s: dict, profile: dict, runtime: float) -> bool:
     if profile["max_bps"]:
         size = _size_bytes(s)
         if size and size / runtime > profile["max_bps"]:
+            return False
+    if profile.get("tv_safe"):
+        if _TV_BAD_RE.search(text):
+            return False
+        measured_codec = str(s.get("_vcodec_real") or s.get("_vcodec") or "").lower()
+        if measured_codec and measured_codec != "h264":
+            return False
+        measured_height = int(s.get("_vheight") or 0)
+        if measured_height > 720:
+            return False
+        # Explicit AVC passes. Unknown-label MP4 passes because probe-verified
+        # Easynews MP4 files can omit resolution/codec in the release name;
+        # unknown MKV and every explicit non-AVC codec are rejected.
+        if not (_TV_AVC_RE.search(text) or measured_codec == "h264" or _TV_MP4_RE.search(text)):
+            return False
+        if _resolution(s) == 0 and not _TV_MP4_RE.search(text):
             return False
     return True
 

@@ -1,5 +1,18 @@
 # Auto Stream — a self-hosted stream picker for your player
 
+> **Fork maintenance (zayi0702):** maintained fork of
+> [arah91-bit/StreamPicker](https://github.com/arah91-bit/StreamPicker).
+> Upstream changes are reviewed manually before merging; versions are pinned
+> for deployment. Fork change: the mobile lane is a **TV Safe** lane —
+> 720p H.264 max, under 12 Mbps, rejecting HEVC/x265, AV1, 10-bit,
+> HDR/Dolby, REMUX, TrueHD and Atmos — for low-RAM TVs that freeze on
+> heavy sources. Probe-measured codec/height are enforced when available;
+> unknown-label MP4 is allowed (verified Easynews files can omit codec in
+> the release name), unknown MKV is rejected. No credentials are bundled;
+> keep your `.env`, addon secret and custom addon URLs private (custom
+> addon URLs are stored in plain config) and run LAN-only or behind HTTPS
+> with a strong dashboard password.
+
 [![Test & publish image](https://github.com/arah91-bit/StreamPicker/actions/workflows/publish.yml/badge.svg)](https://github.com/arah91-bit/StreamPicker/actions/workflows/publish.yml)
 [![Image](https://img.shields.io/badge/ghcr.io-arah91--bit%2Fstreampicker-blue)](https://github.com/arah91-bit/StreamPicker/pkgs/container/streampicker)
 
