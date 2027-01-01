@@ -104,7 +104,7 @@ class KeyShapeTests(unittest.TestCase):
     def test_every_consumer_unpacks_the_same_width(self):
         s = {"title": "Movie 2025 1080p BluRay x264", "url": "https://e/a"}
         key = picker._quality_key(s)
-        self.assertEqual(12, len(key))
+        self.assertEqual(13, len(key))  # + narration-free (31 Dec 2026)
         # Each of these unpacks _quality_key positionally; a mismatch raises.
         picker._probe_key(s)
         picker._delivery_key(key, 0.5, 5_000_000)

@@ -98,6 +98,12 @@ CATALOG = [
      "and with none by this ceiling it answers with nothing rather than a "
      "placeholder an auto-playing player would play. Nuvio gives an addon 60 s "
      "(its HTTP read timeout and its auto-play limit), so keep this under it."),
+    ("TV_FALLBACK_CACHE_TTL", "fast", "num", "1800", _S,
+     "How long a TV tiered-fallback result (1080p H.264 / 720p HEVC when no "
+     "720p H.264 verifies) is reused before re-probing."),
+    ("TV_FALLBACK_PROBE_BUDGET", "fast", "num", "25", _S,
+     "Extra probe time the TV tiered-fallback stages may use beyond the "
+     "normal deadline when the strict TV lane finds nothing."),
     ("FAST_RACE_DEADLINE", "fast", "num", "55", _S,
      "Second player-safety cap on the fast race. The effective limit is the "
      "smaller of this and TOTAL_DEADLINE, so raise them together."),

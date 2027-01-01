@@ -448,6 +448,42 @@ _CAMTS_RE = re.compile(
     r"\bcam\b|\bcam-?rip\b|\bhd-?cam\b|telesync|\b(?:hd|hq)[\s._-]?ts\b|telecine|"
     r"\bscreener\b|\bscr\b|\bdvd-?scr\b|workprint|\bpdvd\b", re.I)
 
+# Descriptive-audio / narration releases: the narration is baked into the
+# only audio track, so there is no clean track to switch to. Explicitly
+# labelled ones are never served. The unlabelled variant measured
+# 31 Dec 2026 (9-1-1 S02E02/S02E03): a generic underscore MP4 with a
+# foreign episode title, no resolution/source/codec/group tokens, one
+# stereo AAC track and no subtitles — a Disney+ audio-description rip.
+# Its fat declared size won the detail key over the normal 720p AMZN
+# NTb release, so suspect files also rank below every proper release.
+_AD_EXPLICIT_RE = re.compile(
+    r"descriptive[\s._-]?audio|audio[\s._-]?description|"
+    r"\bnarration\b|\bnarrated\b|visually[\s._-]?impaired|"
+    r"described[\s._-]?video|\bdvs\b", re.I)
+_RELEASE_TOKEN_RE = re.compile(
+    r"2160p|1080p|720p|480p|web-?dl|web-?rip|hdtv|blu-?ray|remux|"
+    r"dvd-?rip|x264|x265|h\.?264|h\.?265|hevc|avc|ddp|eac3|ac3|dts|"
+    r"aac|amzn|dsnp|\bnf\b|hmax|atvp|pcok|stan|itunes|"
+    r"-[A-Za-z0-9]+\.[A-Za-z0-9]+$", re.I)
+_GENERIC_AD_MP4_RE = re.compile(r"_S\d{1,2}E\d{1,2}_.*\.mp4$", re.I)
+
+
+def _ad_explicit(s: dict) -> bool:
+    return bool(_AD_EXPLICIT_RE.search(_stream_text(s)))
+
+
+def _narration_suspect(s: dict) -> bool:
+    if _ad_explicit(s):
+        return True
+    bh = s.get("behaviorHints") or {}
+    fname = str(bh.get("filename") or "")
+    return bool(_GENERIC_AD_MP4_RE.search(fname)
+                and not _RELEASE_TOKEN_RE.search(fname))
+
+
+def _narration_free(s: dict) -> int:
+    return 0 if _narration_suspect(s) else 1
+
 
 def _resolution(s: dict) -> int:
     text = _stream_text(s)
@@ -1703,8 +1739,11 @@ def _quality_key(s: dict):
     if identity_rank is None:
         identity_rank = 5 if _identity_profile_ctx.get() is None else 1
     tape_free = not (s.get("_interlaced_sample") or _VHS_CAPTURE.search(_stream_text(s)))
+    # Narration-free above detail: a fat descriptive-audio rip must never
+    # outrank a normal release on bitrate (9-1-1 S02E03, 31 Dec 2026).
     return (_identity_leader_flag(s), _audio_ok(s), _decode_ok(s), clean,
-            _display_ok(s), tape_free, _detail(s, qbps), res, _source_rank(s),
+            _narration_free(s), _display_ok(s), tape_free,
+            _detail(s, qbps), res, _source_rank(s),
             _cf_score(s), identity_rank, _size_bytes(s) or 0)
 
 
@@ -1737,10 +1776,10 @@ def _probe_key(s: dict) -> tuple:
     letting an old success outrank a materially better encode or count as proof
     that the candidate's current URL still plays.
     """
-    leader, audio, decode, clean, display, tape_free, detail, res, srank, cf, identity, \
+    leader, audio, decode, clean, narration, display, tape_free, detail, res, srank, cf, identity, \
         size = _quality_key(s)
     prior = int(s.get("_prior_success") or candidate_health.prior_success(s))
-    return (leader, audio, decode, clean, display, tape_free, _qbps_bucket(detail), prior,
+    return (leader, audio, decode, clean, narration, display, tape_free, _qbps_bucket(detail), prior,
             detail, res, srank, cf, identity, size)
 
 
@@ -1768,10 +1807,10 @@ def _delivery_key(qkey: tuple, ttfb: float, speed: float, soft: int = 0):
     only then fall to throughput, so 'when quality is similar, pick the
     faster-streaming one'. Exact detail and size are last, purely deterministic
     tie-breaks."""
-    leader, audio, decode, clean, display, tape_free, detail, res, srank, cf, identity, \
+    leader, audio, decode, clean, narration, display, tape_free, detail, res, srank, cf, identity, \
         size = qkey
     good_start = 1 if ttfb <= GOOD_TTFB else 0
-    return (leader, audio, decode, clean, display, tape_free, good_start,
+    return (leader, audio, decode, clean, narration, display, tape_free, good_start,
             _qbps_bucket(detail), res, soft, srank, cf, identity, speed, detail,
             size)
 
@@ -1789,12 +1828,12 @@ def _verified_key(vr: tuple):
 def _verified_quality_key(vr: tuple):
     """Best-all-around slow order: hard quality first, delivery inside a band."""
     s, r = vr
-    leader, audio, decode, clean, display, tape_free, detail, res, srank, cf, identity, \
+    leader, audio, decode, clean, narration, display, tape_free, detail, res, srank, cf, identity, \
         size = _quality_key(s)
     ttfb = 0.0 if r is None else r.ttfb
     speed = LIBRARY_SPEED if r is None else r.speed_bps
     good_start = 1 if ttfb <= GOOD_TTFB else 0
-    return (leader, audio, decode, clean, display, tape_free, _qbps_bucket(detail), res,
+    return (leader, audio, decode, clean, narration, display, tape_free, _qbps_bucket(detail), res,
             _soft_subs(s), good_start, speed, srank, cf, identity, detail, size)
 
 
@@ -1841,6 +1880,11 @@ def _usable(s: dict, profile: dict, runtime: float) -> bool:
         return False
     # Never serve cam/telesync/screener rips regardless of anything else.
     if _CAMTS_RE.search(text):
+        return False
+    # Explicit descriptive-audio/narration releases: narration is the only
+    # audio track. Never auto-pick; unlabelled suspects are demoted in
+    # _quality_key instead (see _narration_suspect).
+    if _AD_EXPLICIT_RE.search(text):
         return False
     # TRaSH-default rejects: a full BluRay disc/ISO isn't a single playable
     # file, and 3D / upscaled releases are unwanted regardless of source tier.
